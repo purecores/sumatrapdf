@@ -776,11 +776,16 @@ struct MainWindow { // NOLINT(clang-analyzer-optin.performance.Padding)
     } fwdSearchMark;
 
     // ring blinked around the match Find Next/Prev landed on (FlashFindMatch)
+    // and EPLAN PDF JS highlight(page, [x0, y0, x1, y1]) targets
     struct {
         bool show = false; // ring visible in the current blink step
         Vec<Rect> rects;   // match in user coordinates
         int page = 0;
         int step = 0;
+        int maxSteps = 0;   // 0 = use FindFlashSteps()
+        int intervalMs = 0; // 0 = use kFindFlashIntervalMs
+        Color color = 0;
+        bool hasColor = false;
     } findFlash;
 
     StressTest* stressTest = nullptr;

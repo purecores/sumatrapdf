@@ -247,7 +247,8 @@ void FindFlashTick(MainWindow* win, int elapsedMs) {
         return;
     }
     if (FindFlashStep(win)) {
-        win->findFlash.next.Arm(kFindFlashIntervalMs);
+        int interval = win->findFlash.intervalMs > 0 ? win->findFlash.intervalMs : kFindFlashIntervalMs;
+        win->findFlash.next.Arm(interval);
     }
     AppShellInvalidate(win);
 }

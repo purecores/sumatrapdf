@@ -289,6 +289,14 @@ void LinkHandler::ScrollTo(int pageNo, RectF rect, float zoom) {
     ShowLinkDestHighlight(win, pageNo, rect);
 }
 
+void LinkHandler::ShowJsHighlight(int pageNo, RectF rect) {
+    ReportIf(!win || !win->ctrl || win->linkHandler != this);
+    if (!win || !win->ctrl || !win->IsDocLoaded()) {
+        return;
+    }
+    ShowJsHighlightMark(win, pageNo, rect);
+}
+
 void LinkHandler::LaunchURL(Str uri) {
     if (len(uri) == 0) {
         /* ignore missing URLs */;
@@ -376,6 +384,9 @@ void LinkHandler::ScrollTo(IPageDestination* dest) {
     RectF rect = dest->GetRect();
     float zoom = dest->GetZoom();
     ScrollTo(pageNo, rect, zoom);
+    if (dest->isJsHighlight && !rect.IsEmpty()) {
+        ShowJsHighlight(pageNo, rect);
+    }
 }
 
 // Find MainWindow using WindowTab. Different than WindowTab->win in that

@@ -1,0 +1,82 @@
+name: Release Windows Portable ZIP
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag name"
+        required: false
+        default: "v3.6-eplan-portable"
+
+permissions:
+  contents: write
+
+jobs:
+  release-portable:
+    name: Build & Release Windows x64 Portable ZIP
+    runs-on: windows-2025-vs2026
+    steps:
+      - name: Check out source code
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Install bun
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+
+      - name: Lint repo rules
+        run: bun tests/lint-repo-rules.ts
+
+      - name: Build SumatraPDF-static (Release x64)
+        shell: pwsh
+        run: |
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $msbuild = & $vswhere -latest -requires Microsoft.Component.MSBuild -find MSBuild\**\Bin\MSBuild.exe | Select-Object -First 1
+          if (-not $msbuild) { throw "MSBuild not found" }
+          Write-Host "Using MSBuild: $msbuild"
+          & $msbuild vs2022\SumatraPDF.sln /t:SumatraPDF-static /p:Configuration=Release /p:Platform=x64 /m /v:minimal
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Package Portable ZIP
+        shell: pwsh
+        run: |
+          $stageDir = "out\portable-stage"
+          New-Item -ItemType Directory -Force -Path $stageDir | Out-Null
+          Copy-Item "out\rel64\SumatraPDF-static.exe" "$stageDir\SumatraPDF.exe"
+          $zipName = "SumatraPDF-EPLAN-x64-portable.zip"
+          if (Test-Path $zipName) { Remove-Item $zipName -Force }
+          Compress-Archive -Path "$stageDir\SumatraPDF.exe" -DestinationPath $zipName -CompressionLevel Optimal
+          Get-Item $zipName | Select-Object Name, Length
+
+      - name: Upload Artifact
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: SumatraPDF-EPLAN-x64-portable
+          path: SumatraPDF-EPLAN-x64-portable.zip
+          if-no-files-found: error
+
+      - name: Create GitHub Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $tag = if ("${{ github.ref_type }}" -eq "tag") { "${{ github.ref_name }}" } else { "${{ inputs.tag }}" }
+          if (-not $tag) { $tag = "v3.6-eplan-portable" }
+          $zipName = "SumatraPDF-EPLAN-x64-portable.zip"
+          $notes = @"
+          SumatraPDF Windows x64 Portable build with EPLAN P8 2025 PDF JavaScript jump & highlight support.
+
+          ### Highlights
+          - Parses EPLAN P8 2025 PDF JavaScript ``highlight(page, [x0, y0, x1, y1])`` actions on both link annotations (``/A`` and ``/Next``) and bookmarks/outlines, as well as standalone ``pageNum = N`` JS jump actions.
+          - Jumps to the target page/coordinates and flashes a 3px red target ring (500ms interval for 5s), matching Adobe Acrobat's EPLAN highlight behavior.
+          "@
+          gh release view $tag 2>$null
+          if ($LASTEXITCODE -eq 0) {
+            gh release upload $tag $zipName --clobber
+          } else {
+            gh release create $tag $zipName --title "SumatraPDF EPLAN Portable ($tag)" --notes $notes
+          }

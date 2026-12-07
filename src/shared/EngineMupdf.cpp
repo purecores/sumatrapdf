@@ -259,6 +259,9 @@ struct PageDestinationMupdf : IPageDestination {
     // /XYZ zoom level requested by the link (1.0 = 100%). 0 means
     // "not specified" — caller should use document default.
     float destZoom = 0.f;
+    // EPLAN P8 (and similar) JS highlight(page, [x0, y0, x1, y1]) target
+    int jsHighlightPageNo = -1;
+    RectF jsHighlightRect;
 
     PageDestinationMupdf(fz_link* l, fz_outline* o) {
         // exactly one must be provided
@@ -784,6 +787,324 @@ static void PdfLinkQuads(fz_context* ctx, pdf_document* pdfdoc, pdf_page* pdfpag
     fz_catch(ctx) {
         fz_report_error(ctx);
         VecReset(quadsOut);
+    }
+}
+
+static bool IsJsIdentChar(char c) {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '$';
+}
+
+static const char* SkipJsWs(const char* p, const char* end) {
+    while (p < end && (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n')) {
+        p++;
+    }
+    return p;
+}
+
+static bool ParseJsFloat(const char*& p, const char* end, float* out) {
+    p = SkipJsWs(p, end);
+    if (p >= end) {
+        return false;
+    }
+    char buf[64];
+    const char* start = p;
+    if (*p == '+' || *p == '-') {
+        p++;
+    }
+    bool hasDigit = false;
+    while (p < end && *p >= '0' && *p <= '9') {
+        hasDigit = true;
+        p++;
+    }
+    if (p < end && *p == '.') {
+        p++;
+        while (p < end && *p >= '0' && *p <= '9') {
+            hasDigit = true;
+            p++;
+        }
+    }
+    if (!hasDigit) {
+        p = start;
+        return false;
+    }
+    if (p < end && (*p == 'e' || *p == 'E')) {
+        const char* expStart = p;
+        p++;
+        if (p < end && (*p == '+' || *p == '-')) {
+            p++;
+        }
+        bool expDigit = false;
+        while (p < end && *p >= '0' && *p <= '9') {
+            expDigit = true;
+            p++;
+        }
+        if (!expDigit) {
+            p = expStart;
+        }
+    }
+    size_t n = (size_t)(p - start);
+    if (n == 0 || n >= sizeof(buf)) {
+        return false;
+    }
+    memcpy(buf, start, n);
+    buf[n] = 0;
+    float v = fz_strtof(buf, nullptr);
+    if (!isfinite(v)) {
+        return false;
+    }
+    *out = v;
+    return true;
+}
+
+static bool ParseJsInt(const char*& p, const char* end, int* out) {
+    p = SkipJsWs(p, end);
+    if (p >= end) {
+        return false;
+    }
+    const char* start = p;
+    bool neg = false;
+    if (*p == '-') {
+        neg = true;
+        p++;
+    } else if (*p == '+') {
+        p++;
+    }
+    if (p >= end || *p < '0' || *p > '9') {
+        p = start;
+        return false;
+    }
+    int64_t val = 0;
+    while (p < end && *p >= '0' && *p <= '9') {
+        val = val * 10 + (*p - '0');
+        if (val > INT_MAX) {
+            return false;
+        }
+        p++;
+    }
+    *out = neg ? -(int)val : (int)val;
+    return true;
+}
+
+// Parse EPLAN P8 PDF JavaScript jump/highlight actions without executing JS:
+//   highlight(page, [x0, y0, x1, y1]);   (0-based page, PDF user-space rect)
+// Also handles simple `this.pageNum = N` / `pageNum = N` (0-based page) jumps.
+static bool ParseJsHighlightAction(Str js, int* pageNoOut, fz_rect* pdfRectOut, bool* hasRectOut) {
+    if (len(js) == 0 || !pageNoOut || !pdfRectOut || !hasRectOut) {
+        return false;
+    }
+    const char* base = js.s;
+    const char* end = js.s + js.len;
+
+    // 1. EPLAN P8: highlight(page, [x0, y0, x1, y1])
+    constexpr const char* kHighlight = "highlight";
+    constexpr int kHighlightLen = 9;
+    for (const char* cur = base; cur + kHighlightLen < end; cur++) {
+        if (memcmp(cur, kHighlight, kHighlightLen) != 0) {
+            continue;
+        }
+        if (cur > base && IsJsIdentChar(cur[-1])) {
+            continue;
+        }
+        const char* p = SkipJsWs(cur + kHighlightLen, end);
+        if (p >= end || *p != '(') {
+            continue;
+        }
+        p++;
+        int page0 = -1;
+        if (!ParseJsInt(p, end, &page0) || page0 < 0) {
+            continue;
+        }
+        p = SkipJsWs(p, end);
+        if (p >= end || *p != ',') {
+            continue;
+        }
+        p++;
+        p = SkipJsWs(p, end);
+        if (p >= end || *p != '[') {
+            continue;
+        }
+        p++;
+        float coords[4]{};
+        bool ok = true;
+        for (int i = 0; i < 4; i++) {
+            if (!ParseJsFloat(p, end, &coords[i])) {
+                ok = false;
+                break;
+            }
+            p = SkipJsWs(p, end);
+            if (i < 3) {
+                if (p >= end || *p != ',') {
+                    ok = false;
+                    break;
+                }
+                p++;
+            }
+        }
+        if (!ok || p >= end || *p != ']') {
+            continue;
+        }
+        p = SkipJsWs(p + 1, end);
+        if (p >= end || *p != ')') {
+            continue;
+        }
+        float x0 = std::min(coords[0], coords[2]);
+        float y0 = std::min(coords[1], coords[3]);
+        float x1 = std::max(coords[0], coords[2]);
+        float y1 = std::max(coords[1], coords[3]);
+        // EPLAN wire/point targets often have 0 height or tiny dimensions;
+        // pad around center so the highlight ring is always visible.
+        constexpr float kMinSize = 8.f;
+        if (x1 - x0 < kMinSize) {
+            float cx = (x0 + x1) * 0.5f;
+            x0 = cx - kMinSize * 0.5f;
+            x1 = cx + kMinSize * 0.5f;
+        }
+        if (y1 - y0 < kMinSize) {
+            float cy = (y0 + y1) * 0.5f;
+            y0 = cy - kMinSize * 0.5f;
+            y1 = cy + kMinSize * 0.5f;
+        }
+        *pageNoOut = page0 + 1;
+        *pdfRectOut = {x0, y0, x1, y1};
+        *hasRectOut = true;
+        return true;
+    }
+
+    // 2. Fallback: this.pageNum = N or pageNum = N (0-based page index)
+    constexpr const char* kPageNum = "pageNum";
+    constexpr int kPageNumLen = 7;
+    for (const char* cur = base; cur + kPageNumLen < end; cur++) {
+        if (memcmp(cur, kPageNum, kPageNumLen) != 0) {
+            continue;
+        }
+        if (cur > base && IsJsIdentChar(cur[-1])) {
+            continue;
+        }
+        const char* p = SkipJsWs(cur + kPageNumLen, end);
+        if (p >= end || *p != '=' || (p + 1 < end && p[1] == '=')) {
+            continue;
+        }
+        p++;
+        int page0 = -1;
+        if (!ParseJsInt(p, end, &page0) || page0 < 0) {
+            continue;
+        }
+        *pageNoOut = page0 + 1;
+        *pdfRectOut = {};
+        *hasRectOut = false;
+        return true;
+    }
+    return false;
+}
+
+static bool TransformPdfRectToPage(fz_context* ctx, pdf_document* doc, int pageNo, fz_rect pdfRect, RectF* rectOut) {
+    if (!ctx || !doc || !rectOut || pageNo < 1) {
+        return false;
+    }
+    int pageCount = pdf_count_pages(ctx, doc);
+    if (pageNo > pageCount) {
+        return false;
+    }
+    pdf_obj* pageObj = pdf_lookup_page_obj(ctx, doc, pageNo - 1);
+    if (!pageObj) {
+        return false;
+    }
+    fz_matrix targetCtm{};
+    pdf_page_obj_transform(ctx, pageObj, nullptr, &targetCtm);
+    fz_rect transformed = fz_transform_rect(pdfRect, targetCtm);
+    *rectOut = RectF::FromXY(transformed.x0, transformed.y0, transformed.x1, transformed.y1);
+    return !rectOut->IsEmpty();
+}
+
+// Inspect a PDF action (and its /Next chain) for an EPLAN-style JS jump or
+// highlight(page, [x0, y0, x1, y1]). Can throw.
+static bool ExtractJsHighlightFromAction(fz_context* ctx, pdf_document* doc, pdf_obj* action, int* pageNoOut,
+                                         RectF* rectOut, bool* hasRectOut, int depth = 0) {
+    if (!action || depth > 4) {
+        return false;
+    }
+    if (pdf_is_array(ctx, action)) {
+        int n = pdf_array_len(ctx, action);
+        for (int i = 0; i < n; i++) {
+            if (ExtractJsHighlightFromAction(ctx, doc, pdf_array_get(ctx, action, i), pageNoOut, rectOut, hasRectOut,
+                                             depth + 1)) {
+                return true;
+            }
+        }
+        return false;
+    }
+    if (!pdf_is_dict(ctx, action)) {
+        return false;
+    }
+    pdf_obj* s = pdf_dict_get(ctx, action, PDF_NAME(S));
+    if (pdf_name_eq(ctx, s, PDF_NAME(JavaScript))) {
+        pdf_obj* jsObj = pdf_dict_get(ctx, action, PDF_NAME(JS));
+        if (jsObj) {
+            char* js = pdf_load_stream_or_string_as_utf8(ctx, jsObj);
+            if (js) {
+                int targetPage = -1;
+                fz_rect pdfRect{};
+                bool hasRect = false;
+                bool matched = ParseJsHighlightAction(Str(js), &targetPage, &pdfRect, &hasRect);
+                fz_free(ctx, js);
+                if (matched && targetPage >= 1 && targetPage <= pdf_count_pages(ctx, doc)) {
+                    *pageNoOut = targetPage;
+                    *hasRectOut = false;
+                    if (hasRect && TransformPdfRectToPage(ctx, doc, targetPage, pdfRect, rectOut)) {
+                        *hasRectOut = true;
+                    }
+                    return true;
+                }
+            }
+        }
+    }
+    pdf_obj* next = pdf_dict_get(ctx, action, PDF_NAME(Next));
+    if (next) {
+        return ExtractJsHighlightFromAction(ctx, doc, next, pageNoOut, rectOut, hasRectOut, depth + 1);
+    }
+    return false;
+}
+
+static void ApplyJsHighlightToDest(PageDestinationMupdf* dest, int hlPageNo, RectF hlRect, bool hasRect) {
+    if (!dest || hlPageNo < 1) {
+        return;
+    }
+    if (dest->pageNo <= 0) {
+        dest->pageNo = hlPageNo;
+        dest->loc = LocFromPageNo(hlPageNo);
+    }
+    if (hasRect && !hlRect.IsEmpty()) {
+        dest->destX = hlRect.x;
+        dest->destY = hlRect.y;
+        dest->destW = hlRect.dx;
+        dest->destH = hlRect.dy;
+        dest->hasResolvedCoords = true;
+        dest->jsHighlightPageNo = hlPageNo;
+        dest->jsHighlightRect = hlRect;
+        dest->isJsHighlight = true;
+    }
+}
+
+static void PdfLinkJsHighlight(fz_context* ctx, pdf_document* pdfdoc, pdf_page* pdfpage, int pageNo, fz_rect linkRect,
+                               PageDestinationMupdf* dest) {
+    if (!pdfdoc || !pdfpage || !dest) {
+        return;
+    }
+    fz_try(ctx) {
+        fz_rect mediabox;
+        fz_matrix ctm;
+        pdf_page_transform(ctx, pdfpage, &mediabox, &ctm);
+        pdf_obj* annot = FindLinkAnnot(ctx, pdfdoc, pageNo, linkRect, ctm);
+        pdf_obj* action = annot ? pdf_dict_get(ctx, annot, PDF_NAME(A)) : nullptr;
+        int hlPageNo = -1;
+        RectF hlRect{};
+        bool hasRect = false;
+        if (ExtractJsHighlightFromAction(ctx, pdfdoc, action, &hlPageNo, &hlRect, &hasRect)) {
+            ApplyJsHighlightToDest(dest, hlPageNo, hlRect, hasRect);
+        }
+    }
+    fz_catch(ctx) {
+        fz_report_error(ctx);
     }
 }
 
@@ -3185,11 +3506,47 @@ static void AppendJsMenuLinks(fz_context* ctx, pdf_document* doc, pdf_page* pdfp
                 returns.Reset();
             }
         }
-        fz_free(ctx, js);
         if (len(items) == 0) {
+            int hlPageNo = -1;
+            fz_rect pdfRect{};
+            bool hasRect = false;
+            bool matched = ParseJsHighlightAction(Str(js), &hlPageNo, &pdfRect, &hasRect);
+            fz_free(ctx, js);
             delete dest;
+            if (matched && hlPageNo >= 1) {
+                RectF hlRect{kDestUseDefault, kDestUseDefault, kDestUseDefault, kDestUseDefault};
+                bool gotRect = false;
+                fz_try(ctx) {
+                    if (hlPageNo <= pdf_count_pages(ctx, doc)) {
+                        if (hasRect) {
+                            gotRect = TransformPdfRectToPage(ctx, doc, hlPageNo, pdfRect, &hlRect);
+                        }
+                    } else {
+                        hlPageNo = -1;
+                    }
+                }
+                fz_catch(ctx) {
+                    fz_report_error(ctx);
+                    hlPageNo = -1;
+                }
+                if (hlPageNo >= 1) {
+                    auto* jumpDest = new PageDestination();
+                    jumpDest->kind = kindDestinationScrollTo;
+                    jumpDest->pageNo = hlPageNo;
+                    jumpDest->loc = LocFromPageNo(hlPageNo);
+                    jumpDest->rect = gotRect ? hlRect : RectF{kDestUseDefault, kDestUseDefault, kDestUseDefault, kDestUseDefault};
+                    jumpDest->zoom = 0.f;
+                    jumpDest->isJsHighlight = gotRect;
+                    auto* pel = new PageElementDestination(jumpDest);
+                    pel->pageNo = pageNo;
+                    pel->loc = LocFromPageNo(pageNo);
+                    pel->rect = ToRectF(rect);
+                    VecAppend(links, pel);
+                }
+            }
             continue;
         }
+        fz_free(ctx, js);
         dest->items = items;
         dest->returns = returns;
         if (len(levels) > 0) {
@@ -6312,6 +6669,49 @@ static void ApplyOutlineStyles(fz_context* ctx, fz_document* doc, TocItem* first
     fz_drop_outline_iterator(ctx, iter);
 }
 
+static void ApplyOutlineJsHighlights(fz_context* ctx, pdf_document* doc, pdf_obj* outlineObj, TocItem* item, int depth,
+                                     int& budget) {
+    if (depth >= 64) {
+        return;
+    }
+    while (outlineObj && item && budget > 0) {
+        budget--;
+        if (item->dest && item->dest->GetKind() == kindDestinationMupdf) {
+            pdf_obj* action = pdf_dict_get(ctx, outlineObj, PDF_NAME(A));
+            if (action) {
+                int hlPageNo = -1;
+                RectF hlRect{};
+                bool hasRect = false;
+                if (ExtractJsHighlightFromAction(ctx, doc, action, &hlPageNo, &hlRect, &hasRect)) {
+                    ApplyJsHighlightToDest((PageDestinationMupdf*)item->dest, hlPageNo, hlRect, hasRect);
+                }
+            }
+        }
+        pdf_obj* firstChild = pdf_dict_get(ctx, outlineObj, PDF_NAME(First));
+        if (firstChild && item->child) {
+            ApplyOutlineJsHighlights(ctx, doc, firstChild, item->child, depth + 1, budget);
+        }
+        outlineObj = pdf_dict_get(ctx, outlineObj, PDF_NAME(Next));
+        item = item->next;
+    }
+}
+
+static void ApplyOutlineJsHighlights(fz_context* ctx, pdf_document* doc, TocItem* first) {
+    if (!doc || !first) {
+        return;
+    }
+    fz_try(ctx) {
+        pdf_obj* root = pdf_dict_get(ctx, pdf_trailer(ctx, doc), PDF_NAME(Root));
+        pdf_obj* outlines = pdf_dict_get(ctx, root, PDF_NAME(Outlines));
+        pdf_obj* firstObj = pdf_dict_get(ctx, outlines, PDF_NAME(First));
+        int budget = 100000;
+        ApplyOutlineJsHighlights(ctx, doc, firstObj, first, 0, budget);
+    }
+    fz_catch(ctx) {
+        fz_report_error(ctx);
+    }
+}
+
 static void AppendTocChild(TocItem* parent, TocItem* item) {
     item->parent = parent;
     item->next = nullptr;
@@ -6662,6 +7062,9 @@ TocTree* EngineMupdf::BuildToc() {
     if (outline) {
         root = BuildTocTree(nullptr, outline, idCounter, false, 0);
         ApplyOutlineStyles(Ctx(), _doc, root);
+        if (pdfdoc) {
+            ApplyOutlineJsHighlights(Ctx(), pdfdoc, root);
+        }
     }
     if (attachments) {
         att = BuildTocTree(nullptr, attachments, idCounter, true, 0);
@@ -7459,6 +7862,10 @@ static FzPageInfo* GetFzPageInfoLocked(const PageRenderScope& scope, Location lo
             }
             if (dest && len(dest->GetValue()) == 0) {
                 dest->value = PdfLinkContents(ctx, e->pdfdoc, pdfpage, pageNo, link->rect);
+            }
+            IPageDestination* rawDest = pel->AsLink();
+            if (rawDest && rawDest->GetKind() == kindDestinationMupdf) {
+                PdfLinkJsHighlight(ctx, e->pdfdoc, pdfpage, pageNo, link->rect, (PageDestinationMupdf*)rawDest);
             }
             PdfLinkQuads(ctx, e->pdfdoc, pdfpage, pageNo, link->rect, pel->quads);
             VecAppend(pageInfo->links, pel);
@@ -8889,6 +9296,9 @@ static void HandleLinkMupdf(EngineMupdf* e, IPageDestination* dest, ILinkHandler
     int pageNo = e->PageNoFromLocation(loc);
     RectF r{link->destX, link->destY, link->destW, link->destH};
     linkHandler->ScrollTo(pageNo, r, link->destZoom);
+    if (link->isJsHighlight && link->jsHighlightPageNo > 0 && !link->jsHighlightRect.IsEmpty()) {
+        linkHandler->ShowJsHighlight(link->jsHighlightPageNo, link->jsHighlightRect);
+    }
 }
 
 bool EngineMupdf::HandleLink(IPageDestination* dest, ILinkHandler* linkHandler) {

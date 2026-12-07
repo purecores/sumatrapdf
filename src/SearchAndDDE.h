@@ -56,6 +56,7 @@ void ClearSearchResult(MainWindow* win);
 bool OnInverseSearch(MainWindow* win, int x, int y);
 void ShowForwardSearchResult(MainWindow* win, Str fileName, int line, int col, int ret, int page, Vec<Rect>& rects);
 void ShowLinkDestHighlight(MainWindow* win, int pageNo, RectF dest);
+void ShowJsHighlightMark(MainWindow* win, int pageNo, RectF dest);
 void PaintForwardSearchMark(MainWindow* win, Gfx* gfx);
 void PaintFindFlash(MainWindow* win, Gfx* gfx);
 bool FindFlashStep(MainWindow* win);

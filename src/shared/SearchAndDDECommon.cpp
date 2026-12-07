@@ -1207,15 +1207,48 @@ static void StartFindFlash(MainWindow* win, Vec<TextSel>* result) {
         }
     }
     ff.step = 0;
+    ff.maxSteps = 0;
+    ff.intervalMs = 0;
+    ff.hasColor = false;
     ff.show = true;
     ArmFindFlashTimer(win, kFindFlashIntervalMs);
+}
+
+// Blink a red target ring for PDF JavaScript highlight(page, [x0, y0, x1, y1])
+// actions (e.g. EPLAN P8 cross-reference links and bookmarks).
+void ShowJsHighlightMark(MainWindow* win, int pageNo, RectF dest) {
+    if (!win || !win->AsFixed()) {
+        return;
+    }
+    DisplayModel* dm = win->AsFixed();
+    if (!dm->ValidPageNo(pageNo) || dest.IsEmpty()) {
+        return;
+    }
+    Rect r = dest.Round();
+    if (r.IsEmpty()) {
+        return;
+    }
+    auto& ff = win->findFlash;
+    VecReset(ff.rects);
+    VecAppend(ff.rects, r);
+    ff.page = pageNo;
+    ff.step = 0;
+    // match EPLAN's Acrobat JS: 500ms blink interval for 5000ms (10 toggles)
+    ff.maxSteps = 10;
+    ff.intervalMs = 500;
+    ff.color = MkRgb(0xff, 0x00, 0x00);
+    ff.hasColor = true;
+    ff.show = true;
+    ArmFindFlashTimer(win, ff.intervalMs);
+    ScheduleRepaint(win, 0);
 }
 
 // advance the blink; false when it's over and the timer should stop
 bool FindFlashStep(MainWindow* win) {
     auto& ff = win->findFlash;
     ff.step++;
-    if (ff.step >= FindFlashSteps() || len(ff.rects) == 0) {
+    int totalSteps = ff.maxSteps > 0 ? ff.maxSteps : FindFlashSteps();
+    if (ff.step >= totalSteps || len(ff.rects) == 0) {
         ff.show = false;
         return false;
     }
@@ -3243,6 +3276,6 @@ void PaintFindFlash(MainWindow* win, PaintRef ctx) {
 
     Vec<Rect> ring;
     AppendRing(ring, r, kThick);
-    ParsedColor* parsedCol = GetPrefsColor(gSettings->forwardSearch.highlightColor);
-    PaintTransparentRectangles(ctx, clipRc, ring, parsedCol->col, 0xff, 0);
+    Color ringCol = ff.hasColor ? ff.color : GetPrefsColor(gSettings->forwardSearch.highlightColor)->col;
+    PaintTransparentRectangles(ctx, clipRc, ring, ringCol, 0xff, 0);
 }

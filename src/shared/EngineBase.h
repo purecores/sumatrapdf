@@ -23,6 +23,7 @@ struct ILinkHandler {
     virtual bool GoToPrevPage(bool toBottom = false) = 0;
     virtual void ScrollTo(IPageDestination*) = 0;
     virtual void ScrollTo(int pageNo, RectF rect, float zoom) = 0;
+    virtual void ShowJsHighlight(int /*pageNo*/, RectF /*rect*/) {}
     virtual void LaunchURL(Str) = 0;
     virtual void LaunchFile(Str path, IPageDestination*) = 0;
     // first ToC entry whose title (partially) matches name; nullptr if none
@@ -129,6 +130,8 @@ struct IPageDestination : KindBase {
     // an EPUB footnote reference: a click shows the note in a popup
     bool isNoteRef = false;
     bool isBrokenPdfFootnote = false;
+    // PDF JavaScript highlight(page, [x0, y0, x1, y1]) target (e.g. EPLAN P8)
+    bool isJsHighlight = false;
 
     virtual ~IPageDestination() = default;
 
